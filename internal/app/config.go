@@ -114,7 +114,6 @@ func DefaultShortcuts() ShortcutConfig {
 		PinFromClipboard:    "Alt+3",
 		TogglePins:          "Alt+H",
 		ClipboardHistory:    "Alt+V",
-		Shelf:               "Alt+E",
 		LivePin:             "Alt+L",
 	}
 }

@@ -28,10 +28,11 @@ enum ClipClipboard {
         }
     }
 
+    @discardableResult
     @MainActor static func copy(
         source: ClipSource, edit: ClipTimeline, gif: Bool, profile: GIFProfile,
         board: NSPasteboard, directory: URL, expectedGeneration: Int? = nil, progressBar: Bool = false
-    ) async throws {
+    ) async throws -> URL {
         let generation = expectedGeneration ?? board.changeCount
         guard generation == board.changeCount else { throw Failure.changed }
         try preparePasteDirectory(directory)
@@ -50,10 +51,13 @@ enum ClipClipboard {
                 throw Failure.write
             }
         }
+        _ = item.setData(Data(), forType: NSPasteboard.PasteboardType(ClipboardHistoryTypes.internalMarker))
         guard generation == board.changeCount else { throw Failure.changed }
         board.clearContents()
         guard board.writeObjects([item]) else { throw Failure.write }
+        ClipboardWatcher.shared.syncBaseline(board.changeCount)
         published = true
+        return url
     }
 }
 

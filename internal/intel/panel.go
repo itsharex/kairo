@@ -119,6 +119,7 @@ type NoticeOptions struct {
 type ResultPanel struct {
 	win                      *mygo.Window
 	configureWindow          func(uintptr, bool)
+	setWindowAlpha           func(uintptr, float64)
 	title                    *ui.Signal[string]
 	body                     *ui.Signal[string]
 	output                   *streamOutput
@@ -191,7 +192,9 @@ func NewResultPanel(bundle ...*i18n.Manager) *ResultPanel {
 	if b == nil {
 		b = i18n.NewManager(i18n.ModeAuto, nil)
 	}
-	return newResultWindow(b, bridge.ConfigureResultWindow)
+	p := newResultWindow(b, bridge.ConfigureResultWindow)
+	p.setWindowAlpha = bridge.SetWindowAlpha
+	return p
 }
 
 func newResultWindow(b *i18n.Manager, configure func(uintptr, bool)) *ResultPanel {
@@ -1398,10 +1401,15 @@ func (p *ResultPanel) begin(cancel context.CancelFunc) uint64 {
 // Reposition only when ordering a hidden panel in. An OCR handoff, language
 // switch or retry must not undo a drag while the window remains visible.
 func (p *ResultPanel) present(displayID int64, continuing bool) {
+	p.presentWithFade(displayID, continuing, false)
+}
+
+func (p *ResultPanel) presentWithFade(displayID int64, continuing, resizedWhileHidden bool) {
 	if continuing {
 		return
 	}
-	if !p.win.IsVisible() {
+	wasVisible := p.win.IsVisible()
+	if !wasVisible {
 		display := mygo.Screen.DisplayNearestPoint(mygo.Screen.CursorScreenPoint())
 		if displayID != 0 {
 			display = mygo.Screen.PrimaryDisplay()
@@ -1425,6 +1433,27 @@ func (p *ResultPanel) present(displayID int64, continuing bool) {
 		} else {
 			p.win.Center()
 		}
+	}
+	handle := p.win.NativeHandle()
+	if !wasVisible && resizedWhileHidden && handle != 0 && p.setWindowAlpha != nil {
+		// Hide the stale GPU framebuffer for one frame after resizing a hidden
+		// reused panel so AppKit never stretches the previous view across the
+		// new aspect ratio before the first layout/paint commits.
+		p.setWindowAlpha(handle, 0)
+		p.win.Show()
+		p.win.Focus()
+		go func() {
+			time.Sleep(24 * time.Millisecond)
+			mygo.RunOnMain(func() {
+				if p.win != nil && p.setWindowAlpha != nil {
+					p.setWindowAlpha(p.win.NativeHandle(), 1)
+				}
+			})
+		}()
+		return
+	}
+	if handle != 0 && p.setWindowAlpha != nil {
+		p.setWindowAlpha(handle, 1)
 	}
 	p.win.Show()
 	p.win.Focus()
@@ -1483,6 +1512,8 @@ func (p *ResultPanel) start(ctx context.Context, title, source, actionText, init
 		p.actionText.Set(actionText)
 		p.status.Set("")
 		continuing := translation && p.showTranslation.Peek() && p.win.IsVisible()
+		wasVisible := p.win.IsVisible()
+		prevW, prevH := p.win.Size()
 		p.setPinned(continuing && p.pinned.Peek())
 		p.showSource.Set(translation || source != "")
 		p.showTranslation.Set(translation)
@@ -1527,7 +1558,8 @@ func (p *ResultPanel) start(ctx context.Context, title, source, actionText, init
 		} else if view.ocrImage == nil {
 			p.win.SetSize(500, 400)
 		}
-		p.present(view.display, continuing)
+		newW, newH := p.win.Size()
+		p.presentWithFade(view.display, continuing, !wasVisible && (newW != prevW || newH != prevH))
 	})
 	return child, gen
 }

@@ -4,6 +4,36 @@ import ScreenCaptureKit
 import UniformTypeIdentifiers
 
 @MainActor private var recorder: RecordingPanel?
+public typealias RecordingExportCallback = @convention(c) (UnsafePointer<CChar>?) -> Void
+@MainActor private var recordingExportCallback: RecordingExportCallback?
+
+private struct RecordingExportPayload: Codable {
+    let filePath: String
+    let format: String
+    let durationSec: Double
+    let width: Int
+    let height: Int
+    let fileSize: Int64
+    let copyMedia: Bool
+    let coverBase64: String?
+}
+
+@_cdecl("kairo_set_recording_exported_callback")
+public func kairo_set_recording_exported_callback(_ cb: RecordingExportCallback?) {
+    onMain {
+        MainActor.assumeIsolated {
+            recordingExportCallback = cb
+        }
+    }
+}
+
+@_cdecl("kairo_open_file")
+public func kairo_open_file(_ path: UnsafePointer<CChar>?) -> Int32 {
+    guard let path, let str = String(validatingUTF8: path), !str.isEmpty else { return -1 }
+    let url = URL(fileURLWithPath: str)
+    guard FileManager.default.fileExists(atPath: url.path) else { return -1 }
+    return onMain { NSWorkspace.shared.open(url) ? 0 : -1 }
+}
 
 @_cdecl("kairo_focus_recording")
 public func kairo_focus_recording() -> Int32 {
@@ -1096,18 +1126,42 @@ enum ClipShortcut: Int, CaseIterable {
         let bar = gif && gifProgressBar
         job = Task {
             do {
+                let exportedURL: URL
+                let copyMedia: Bool
                 switch destination {
                 case .file(let url):
                     try await ClipExport.save(
                         source: source, edit: edit, to: url, gif: gif, profile: profile, progressBar: bar)
                     kairo_show_copy_toast(display, text("已保存 ", "Saved ") + url.lastPathComponent)
+                    exportedURL = url
+                    copyMedia = false
                 case .copy(let generation):
                     let dir = FileManager.default.temporaryDirectory.appendingPathComponent(
                         "Kairo-Clipboard", isDirectory: true)
-                    try await ClipClipboard.copy(
+                    exportedURL = try await ClipClipboard.copy(
                         source: source, edit: edit, gif: gif, profile: profile, board: .general, directory: dir,
                         expectedGeneration: generation, progressBar: bar)
                     kairo_show_copy_toast(display, text("已复制 ", "Copied ") + (gif ? "GIF" : "MP4"))
+                    copyMedia = true
+                }
+                if let cb = recordingExportCallback {
+                    let cover = try? await source.framePNG(edit, at: 0)
+                    let fileSize = (try? exportedURL.resourceValues(forKeys: [.fileSizeKey]).fileSize).map(Int64.init) ?? 0
+                    let duration = max(0, edit.seconds / max(0.01, edit.speed))
+                    let payload = RecordingExportPayload(
+                        filePath: exportedURL.path,
+                        format: gif ? "GIF" : "MP4",
+                        durationSec: duration,
+                        width: Int(pixels.width),
+                        height: Int(pixels.height),
+                        fileSize: fileSize,
+                        copyMedia: copyMedia,
+                        coverBase64: cover?.base64EncodedString()
+                    )
+                    if let data = try? JSONEncoder().encode(payload),
+                       let raw = String(data: data, encoding: .utf8) {
+                        raw.withCString { cb($0) }
+                    }
                 }
                 discard()
             } catch {

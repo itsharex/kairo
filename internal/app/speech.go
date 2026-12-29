@@ -91,6 +91,7 @@ func (c *Coordinator) speakText(text string, playback func(bridge.PlaybackState)
 	c.StopSpeaking()
 	cfg := c.Config().TTS
 	lang := speechLanguage(text)
+	c.recordSpeechHistory(text, lang, cfg)
 	ctx, cancel := context.WithCancel(c.ctx)
 	gen := c.speechGen
 	c.speechCancel = func() {

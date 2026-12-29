@@ -86,6 +86,39 @@ public func kairo_ocr_code(
     runOCR(rgba, width, height, outJSON, outError, correctLanguage: false)
 }
 
+@_cdecl("kairo_ocr_barcodes")
+public func kairo_ocr_barcodes(
+    _ rgba: UnsafeRawPointer?,
+    _ width: Int32,
+    _ height: Int32,
+    _ outJSON: UnsafeMutablePointer<UnsafeMutablePointer<CChar>?>?,
+    _ outError: UnsafeMutablePointer<UnsafeMutablePointer<CChar>?>?
+) -> Int32 {
+    outJSON?.pointee = nil
+    outError?.pointee = nil
+    guard let rgba = rgba else {
+        writeError(outError, "ocr: empty image buffer")
+        return -1
+    }
+    do {
+        let data = try detectBarcodesOnly(rgba: rgba, width: width, height: height)
+        guard let string = String(data: data, encoding: .utf8) else {
+            writeError(outError, "ocr: invalid JSON encoding")
+            return -1
+        }
+        outJSON?.pointee = strdup(string)
+        return 0
+    } catch {
+        writeError(outError, sanitizedMessage(error))
+        return -1
+    }
+}
+
+@_cdecl("kairo_ocr_warmup")
+public func kairo_ocr_warmup() {
+    warmupVisionOCR()
+}
+
 private func runOCR(
     _ rgba: UnsafeRawPointer?, _ width: Int32, _ height: Int32,
     _ outJSON: UnsafeMutablePointer<UnsafeMutablePointer<CChar>?>?,

@@ -26,6 +26,10 @@ func (e *StripError) Unwrap() error { return e.Cause }
 // Only the strip entering the native bridge needs a tightly packed buffer.
 // Never return partial text: a failed scan must not look like a clean redaction.
 func recognizeStrips(ctx context.Context, img *image.NRGBA, run recognizeFunc) (OCRResult, error) {
+	return recognizeStripsWithOverview(ctx, img, run, run)
+}
+
+func recognizeStripsWithOverview(ctx context.Context, img *image.NRGBA, run, overviewRun recognizeFunc) (OCRResult, error) {
 	if err := ctx.Err(); err != nil {
 		return OCRResult{}, err
 	}
@@ -34,7 +38,7 @@ func recognizeStrips(ctx context.Context, img *image.NRGBA, run recognizeFunc) (
 	}
 	w, h := img.Rect.Dx(), img.Rect.Dy()
 	length, short := max(w, h), min(w, h)
-	if length <= 1800 || length < short*2 && length <= 4096 {
+	if length <= 2800 || length < short*3 && length <= 4096 {
 		return run(ctx, img)
 	}
 	vertical := h >= w
@@ -92,7 +96,11 @@ func recognizeStrips(ctx context.Context, img *image.NRGBA, run recognizeFunc) (
 		size := image.Rect(0, 0, max(1, w*1600/length), max(1, h*1600/length))
 		overview := image.NewNRGBA(size)
 		draw.ApproxBiLinear.Scale(overview, size, img, img.Rect, draw.Src, nil)
-		res, err := run(ctx, overview)
+		scanOverview := overviewRun
+		if scanOverview == nil {
+			scanOverview = run
+		}
+		res, err := scanOverview(ctx, overview)
 		if err != nil {
 			return OCRResult{}, fmt.Errorf("ocr: overview: %w", err)
 		}

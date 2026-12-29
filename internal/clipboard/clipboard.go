@@ -15,42 +15,94 @@ import (
 	"image"
 	"image/draw"
 	"image/png"
+	"io"
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
-	"github.com/xkrfer/kairo/internal/capture"
+	xdraw "golang.org/x/image/draw"
 )
 
 // Kind classifies a history entry.
 type Kind string
 
 const (
-	KindText  Kind = "text"
-	KindImage Kind = "image"
-	KindFile  Kind = "file"
+	KindText      Kind = "text"
+	KindImage     Kind = "image"
+	KindFile      Kind = "file"
+	KindOCR       Kind = "ocr"
+	KindTranslate Kind = "translate"
+	KindAI        Kind = "ai"
+	KindRecording Kind = "recording"
+	KindSpeech    Kind = "speech"
 )
 
-// Entry is one clipboard history item. Text never leaves encrypted storage
-// nor error messages.
+// Entry is one unified history item. Sensitive text never leaves encrypted
+// storage nor error messages.
 type Entry struct {
-	ID          string    `json:"id"`
-	Kind        Kind      `json:"kind"`
-	Text        string    `json:"text,omitempty"`
-	BlobHash    string    `json:"blobHash,omitempty"`
-	URLs        []string  `json:"urls,omitempty"`
-	FileNames   []string  `json:"fileNames,omitempty"`
-	ContentHash string    `json:"contentHash"`
-	SourceApp   string    `json:"sourceApp,omitempty"`
-	SourceName  string    `json:"sourceName,omitempty"`
-	Pinned      bool      `json:"pinned"`
-	CreatedAt   time.Time `json:"createdAt"`
-	LastUsedAt  time.Time `json:"lastUsedAt"`
+	ID           string    `json:"id"`
+	Kind         Kind      `json:"kind"`
+	Title        string    `json:"title,omitempty"`
+	Text         string    `json:"text,omitempty"`
+	SourceText   string    `json:"sourceText,omitempty"`
+	SourceLang   string    `json:"sourceLang,omitempty"`
+	TargetLang   string    `json:"targetLang,omitempty"`
+	Engine       string    `json:"engine,omitempty"`
+	Voice        string    `json:"voice,omitempty"`
+	ActionID     string    `json:"actionId,omitempty"`
+	Barcodes     []string  `json:"barcodes,omitempty"`
+	IsQR         bool      `json:"isQR,omitempty"`
+	BlobHash     string    `json:"blobHash,omitempty"`
+	URLs         []string  `json:"urls,omitempty"`
+	FileNames    []string  `json:"fileNames,omitempty"`
+	FilePath     string    `json:"filePath,omitempty"`
+	ManagedMedia bool      `json:"managedMedia,omitempty"`
+	Format       string    `json:"format,omitempty"`
+	DurationSec  float64   `json:"durationSec,omitempty"`
+	Width        int       `json:"width,omitempty"`
+	Height       int       `json:"height,omitempty"`
+	FileSize     int64     `json:"fileSize,omitempty"`
+	Origin       string    `json:"origin,omitempty"`
+	IndexedText  string    `json:"indexedText,omitempty"`
+	TextIndexed  bool      `json:"textIndexed,omitempty"`
+	ContentHash  string    `json:"contentHash"`
+	SourceApp    string    `json:"sourceApp,omitempty"`
+	SourceName   string    `json:"sourceName,omitempty"`
+	Pinned       bool      `json:"pinned"`
+	CreatedAt    time.Time `json:"createdAt"`
+	LastUsedAt   time.Time `json:"lastUsedAt"`
+}
+
+// Record is the structured input for adding non-clipboard or enriched history items.
+type Record struct {
+	Kind        Kind
+	Title       string
+	Text        string
+	SourceText  string
+	SourceLang  string
+	TargetLang  string
+	Engine      string
+	Voice       string
+	ActionID    string
+	Barcodes    []string
+	IsQR        bool
+	ImagePNG    []byte
+	FilePath    string
+	CopyMedia   bool // copy recording file into managed history/media storage
+	Format      string
+	DurationSec float64
+	Width       int
+	Height      int
+	FileSize    int64
+	Origin      string
+	SourceApp   string
+	SourceName  string
 }
 
 // Sample is the raw data sampled from NSPasteboard for one change.
@@ -70,12 +122,14 @@ const (
 	minMaxEntries     = 100
 	maxMaxEntries     = 2000
 	DefaultMaxAgeDays = 90
-	maxTextBytes      = 2 << 20
-	maxImageBytes     = 25 << 20
-	maxSearchBytes    = 4096
-	thumbMaxEdge      = 160
-	indexVersion      = "kairo-clip:v1:"
-	indexFileName     = "index.enc"
+	maxTextBytes        = 2 << 20
+	maxImageBytes       = 25 << 20
+	maxManagedMediaFile = 200 << 20
+	maxManagedMediaSum  = 512 << 20
+	maxSearchBytes      = 4096
+	thumbMaxEdge        = 160
+	indexVersion        = "kairo-clip:v1:"
+	indexFileName       = "index.enc"
 )
 
 // DefaultIgnoreApps covers password managers and system credential UIs.
@@ -136,16 +190,20 @@ func newID(kind Kind, hash string) string {
 
 // Store is the encrypted in-memory clipboard history index with blob files.
 type Store struct {
-	mu        sync.RWMutex
-	dir       string
-	aead      cipher.AEAD
-	maxCount  int
-	maxAge    time.Duration
-	entries   []Entry
-	byID      map[string]int
-	byContent map[string]int
-	thumbs    *thumbCache
-	now       func() time.Time
+	mu           sync.RWMutex
+	dir          string
+	aead         cipher.AEAD
+	maxCount     int
+	maxAge       time.Duration
+	entries      []Entry
+	byID         map[string]int
+	byContent    map[string]int
+	thumbs       *thumbCache
+	previews     *thumbCache
+	decodeSem    chan struct{}
+	inflightMu   sync.Mutex
+	inflightLoad map[string][]func(*image.NRGBA)
+	now          func() time.Time
 }
 
 // Options configure a Store.
@@ -180,14 +238,17 @@ func NewStore(o Options) (*Store, error) {
 		maxAge = time.Duration(d) * 24 * time.Hour
 	}
 	s := &Store{
-		dir:       o.Dir,
-		aead:      aead,
-		maxCount:  NormalizeMaxEntries(o.MaxEntries),
-		maxAge:    maxAge,
-		byID:      make(map[string]int),
-		byContent: make(map[string]int),
-		thumbs:    newThumbCache(128),
-		now:       now,
+		dir:          o.Dir,
+		aead:         aead,
+		maxCount:     NormalizeMaxEntries(o.MaxEntries),
+		maxAge:       maxAge,
+		byID:         make(map[string]int),
+		byContent:    make(map[string]int),
+		thumbs:       newThumbCache(128),
+		previews:     newThumbCache(16),
+		decodeSem:    make(chan struct{}, 3),
+		inflightLoad: make(map[string][]func(*image.NRGBA)),
+		now:          now,
 	}
 	if err := s.load(); err != nil {
 		return nil, err
@@ -216,9 +277,7 @@ func (s *Store) Entries() []Entry {
 	defer s.mu.RUnlock()
 	out := make([]Entry, len(s.entries))
 	for i, e := range s.entries {
-		e.URLs = append([]string(nil), e.URLs...)
-		e.FileNames = append([]string(nil), e.FileNames...)
-		out[i] = e
+		out[i] = cloneEntry(e)
 	}
 	return out
 }
@@ -231,10 +290,14 @@ func (s *Store) Entry(id string) (Entry, bool) {
 	if !ok {
 		return Entry{}, false
 	}
-	e := s.entries[i]
+	return cloneEntry(s.entries[i]), true
+}
+
+func cloneEntry(e Entry) Entry {
 	e.URLs = append([]string(nil), e.URLs...)
 	e.FileNames = append([]string(nil), e.FileNames...)
-	return e, true
+	e.Barcodes = append([]string(nil), e.Barcodes...)
+	return e
 }
 
 // Add inserts a sample or refreshes the matching entry. Image blobs are
@@ -263,12 +326,16 @@ func (s *Store) Add(sample Sample) (Entry, bool) {
 
 	var blobHash string
 	var pngData []byte
+	var width, height int
 	if sample.Kind == KindImage {
 		if len(sample.ImagePNG) == 0 {
 			return Entry{}, false
 		}
 		blobHash = HashBytes(sample.ImagePNG)
 		pngData = sample.ImagePNG
+		if cfg, err := png.DecodeConfig(bytes.NewReader(pngData)); err == nil {
+			width, height = cfg.Width, cfg.Height
+		}
 	}
 
 	s.mu.Lock()
@@ -276,9 +343,12 @@ func (s *Store) Add(sample Sample) (Entry, bool) {
 
 	if idx, ok := s.byContent[string(sample.Kind)+":"+hash]; ok && idx >= 0 && idx < len(s.entries) {
 		s.entries[idx].LastUsedAt = now
+		if width > 0 && s.entries[idx].Width == 0 {
+			s.entries[idx].Width, s.entries[idx].Height = width, height
+		}
 		s.moveToFrontLocked(idx)
 		_ = s.persistLocked()
-		return s.entries[0], true
+		return cloneEntry(s.entries[0]), true
 	}
 
 	entry := Entry{
@@ -287,6 +357,9 @@ func (s *Store) Add(sample Sample) (Entry, bool) {
 		Text:        sample.Text,
 		BlobHash:    blobHash,
 		URLs:        append([]string(nil), sample.URLs...),
+		Width:       width,
+		Height:      height,
+		Origin:      "clipboard",
 		ContentHash: hash,
 		SourceApp:   sample.SourceApp,
 		SourceName:  sample.SourceName,
@@ -317,12 +390,238 @@ func (s *Store) Add(sample Sample) (Entry, bool) {
 	s.evictLocked(now)
 	_ = s.persistLocked()
 	if idx, ok := s.byID[entry.ID]; ok && idx >= 0 && idx < len(s.entries) {
-		got := s.entries[idx]
-		got.URLs = append([]string(nil), got.URLs...)
-		got.FileNames = append([]string(nil), got.FileNames...)
-		return got, true
+		return cloneEntry(s.entries[idx]), true
 	}
 	return Entry{}, false
+}
+
+// AddRecord inserts or updates a unified history record (screenshot, OCR,
+// translation, AI action, recording, speech, or text).
+func (s *Store) AddRecord(rec Record) (Entry, bool) {
+	if s == nil || len(rec.Text) > maxTextBytes || len(rec.SourceText) > maxTextBytes || len(rec.ImagePNG) > maxImageBytes {
+		return Entry{}, false
+	}
+	rec.Text = strings.TrimSpace(rec.Text)
+	rec.SourceText = strings.TrimSpace(rec.SourceText)
+	rec.Title = strings.TrimSpace(rec.Title)
+	rec.FilePath = strings.TrimSpace(rec.FilePath)
+	rec.Format = strings.ToUpper(strings.TrimSpace(rec.Format))
+
+	switch rec.Kind {
+	case KindText:
+		if rec.Text == "" {
+			return Entry{}, false
+		}
+	case KindImage:
+		if len(rec.ImagePNG) == 0 {
+			return Entry{}, false
+		}
+	case KindOCR:
+		if rec.Text == "" && len(rec.Barcodes) == 0 {
+			return Entry{}, false
+		}
+	case KindTranslate:
+		if rec.SourceText == "" || rec.Text == "" {
+			return Entry{}, false
+		}
+	case KindAI:
+		if rec.Text == "" {
+			return Entry{}, false
+		}
+	case KindRecording:
+		if rec.FilePath == "" {
+			return Entry{}, false
+		}
+	case KindSpeech:
+		if rec.Text == "" {
+			return Entry{}, false
+		}
+	default:
+		return Entry{}, false
+	}
+
+	var blobHash string
+	var pngData []byte
+	width, height := rec.Width, rec.Height
+	if len(rec.ImagePNG) > 0 {
+		blobHash = HashBytes(rec.ImagePNG)
+		pngData = rec.ImagePNG
+		if width == 0 || height == 0 {
+			if cfg, err := png.DecodeConfig(bytes.NewReader(pngData)); err == nil {
+				width, height = cfg.Width, cfg.Height
+			}
+		}
+	}
+
+	filePath := rec.FilePath
+	managedMedia := false
+	fileSize := rec.FileSize
+	mediaHash := ""
+	if rec.Kind == KindRecording && filePath != "" {
+		if info, err := os.Stat(filePath); err == nil {
+			if fileSize <= 0 {
+				fileSize = info.Size()
+			}
+			if rec.CopyMedia && info.Mode().IsRegular() && info.Size() > 0 && info.Size() <= maxManagedMediaFile {
+				if copied, mHash, err := s.copyManagedMedia(filePath, rec.Format); err == nil {
+					filePath = copied
+					managedMedia = true
+					mediaHash = mHash
+				}
+			}
+		}
+	}
+
+	hash := recordContentHash(rec, blobHash, filePath, mediaHash)
+	id := newID(rec.Kind, hash)
+	now := s.now()
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if blobHash != "" {
+		if err := s.writeBlobLocked(blobHash, pngData); err != nil {
+			return Entry{}, false
+		}
+	}
+
+	if idx, ok := s.byContent[string(rec.Kind)+":"+hash]; ok && idx >= 0 && idx < len(s.entries) {
+		e := &s.entries[idx]
+		e.LastUsedAt = now
+		if rec.Title != "" {
+			e.Title = rec.Title
+		}
+		if rec.Text != "" {
+			e.Text = rec.Text
+		}
+		if rec.SourceText != "" {
+			e.SourceText = rec.SourceText
+		}
+		if rec.SourceLang != "" {
+			e.SourceLang = rec.SourceLang
+		}
+		if rec.TargetLang != "" {
+			e.TargetLang = rec.TargetLang
+		}
+		if rec.Engine != "" {
+			e.Engine = rec.Engine
+		}
+		if rec.Voice != "" {
+			e.Voice = rec.Voice
+		}
+		if len(rec.Barcodes) > 0 {
+			e.Barcodes = append([]string(nil), rec.Barcodes...)
+		}
+		if blobHash != "" {
+			e.BlobHash = blobHash
+		}
+		if width > 0 && height > 0 {
+			e.Width, e.Height = width, height
+		}
+		if filePath != "" {
+			e.FilePath = filePath
+			e.ManagedMedia = managedMedia
+		}
+		if fileSize > 0 {
+			e.FileSize = fileSize
+		}
+		if rec.DurationSec > 0 {
+			e.DurationSec = rec.DurationSec
+		}
+		if rec.Format != "" {
+			e.Format = rec.Format
+		}
+		s.moveToFrontLocked(idx)
+		s.evictManagedMediaLocked()
+		_ = s.persistLocked()
+		return cloneEntry(s.entries[0]), true
+	}
+
+	entry := Entry{
+		ID:           id,
+		Kind:         rec.Kind,
+		Title:        rec.Title,
+		Text:         rec.Text,
+		SourceText:   rec.SourceText,
+		SourceLang:   rec.SourceLang,
+		TargetLang:   rec.TargetLang,
+		Engine:       rec.Engine,
+		Voice:        rec.Voice,
+		ActionID:     rec.ActionID,
+		Barcodes:     append([]string(nil), rec.Barcodes...),
+		IsQR:         rec.IsQR,
+		BlobHash:     blobHash,
+		FilePath:     filePath,
+		ManagedMedia: managedMedia,
+		Format:       rec.Format,
+		DurationSec:  rec.DurationSec,
+		Width:        width,
+		Height:       height,
+		FileSize:     fileSize,
+		Origin:       rec.Origin,
+		ContentHash:  hash,
+		SourceApp:    rec.SourceApp,
+		SourceName:   rec.SourceName,
+		CreatedAt:    now,
+		LastUsedAt:   now,
+	}
+	s.entries = append([]Entry{entry}, s.entries...)
+	s.rebuildLocked()
+	s.evictLocked(now)
+	s.evictManagedMediaLocked()
+	_ = s.persistLocked()
+	if idx, ok := s.byID[entry.ID]; ok && idx >= 0 && idx < len(s.entries) {
+		return cloneEntry(s.entries[idx]), true
+	}
+	return Entry{}, false
+}
+
+func recordContentHash(rec Record, blobHash, filePath, mediaHash string) string {
+	h := sha256.New()
+	h.Write([]byte(rec.Kind))
+	h.Write([]byte{0})
+	switch rec.Kind {
+	case KindImage:
+		h.Write([]byte(blobHash))
+	case KindOCR:
+		if rec.IsQR {
+			h.Write([]byte("qr:"))
+		}
+		h.Write([]byte(rec.Text))
+		h.Write([]byte{0})
+		for _, code := range rec.Barcodes {
+			h.Write([]byte(code))
+			h.Write([]byte{0})
+		}
+		if blobHash != "" && rec.Text == "" {
+			h.Write([]byte(blobHash))
+		}
+	case KindTranslate:
+		h.Write([]byte(rec.SourceText))
+		h.Write([]byte{0})
+		h.Write([]byte(rec.TargetLang))
+		h.Write([]byte{0})
+		h.Write([]byte(rec.Engine))
+	case KindAI:
+		h.Write([]byte(rec.ActionID))
+		h.Write([]byte{0})
+		h.Write([]byte(rec.SourceText))
+		h.Write([]byte{0})
+		h.Write([]byte(blobHash))
+	case KindRecording:
+		if mediaHash != "" {
+			h.Write([]byte(mediaHash))
+		} else {
+			h.Write([]byte(filePath))
+			h.Write([]byte{0})
+			h.Write([]byte(rec.Format))
+		}
+	case KindSpeech:
+		h.Write([]byte(rec.Text))
+	default:
+		h.Write([]byte(rec.Text))
+	}
+	return hex.EncodeToString(h.Sum(nil))
 }
 
 // Touch refreshes last_used_at and moves the entry to the front.
@@ -350,6 +649,48 @@ func (s *Store) SetPinned(id string, pinned bool) bool {
 	s.entries[idx].Pinned = pinned
 	_ = s.persistLocked()
 	return true
+}
+
+// SetIndexedText stores background offline OCR text for a screenshot entry
+// without disturbing entry order or LastUsedAt.
+func (s *Store) SetIndexedText(id, text string) bool {
+	if s == nil || id == "" {
+		return false
+	}
+	text = strings.TrimSpace(text)
+	if len(text) > maxTextBytes {
+		text = text[:maxTextBytes]
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	idx, ok := s.byID[id]
+	if !ok {
+		return false
+	}
+	s.entries[idx].IndexedText = text
+	s.entries[idx].TextIndexed = true
+	_ = s.persistLocked()
+	return true
+}
+
+// PendingImageIndexIDs returns IDs of screenshot entries that have not yet been
+// offline-indexed, newest first, up to limit.
+func (s *Store) PendingImageIndexIDs(limit int) []string {
+	if s == nil || limit <= 0 {
+		return nil
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	var ids []string
+	for _, e := range s.entries {
+		if e.Kind == KindImage && !e.TextIndexed && e.BlobHash != "" {
+			ids = append(ids, e.ID)
+			if len(ids) >= limit {
+				break
+			}
+		}
+	}
+	return ids
 }
 
 // Delete removes an entry and collects orphaned blobs.
@@ -381,6 +722,7 @@ func (s *Store) Clear(keepPinned bool) {
 	s.rebuildLocked()
 	s.gcBlobsLocked()
 	s.thumbs.clear()
+	s.previews.clear()
 	_ = s.persistLocked()
 }
 
@@ -398,7 +740,7 @@ func (s *Store) Search(kind, query string) []Entry {
 			if !e.Pinned {
 				continue
 			}
-		case "text", "image", "file":
+		case "text", "image", "file", "ocr", "translate", "ai", "recording", "speech":
 			if string(e.Kind) != kind {
 				continue
 			}
@@ -406,10 +748,7 @@ func (s *Store) Search(kind, query string) []Entry {
 		if !matchesAll(e, terms) {
 			continue
 		}
-		cp := e
-		cp.URLs = append([]string(nil), e.URLs...)
-		cp.FileNames = append([]string(nil), e.FileNames...)
-		out = append(out, cp)
+		out = append(out, cloneEntry(e))
 	}
 	return out
 }
@@ -429,7 +768,12 @@ func matchesAll(e Entry, terms []string) bool {
 	if len(terms) == 0 {
 		return true
 	}
-	hay := strings.ToLower(e.Text + "\x00" + strings.Join(e.FileNames, "\x00") + "\x00" + e.SourceName + "\x00" + e.SourceApp)
+	hay := strings.ToLower(strings.Join([]string{
+		e.Title, e.Text, e.SourceText, e.IndexedText, e.Engine, e.Voice, e.Format, e.FilePath,
+		strings.Join(e.Barcodes, "\x00"),
+		strings.Join(e.FileNames, "\x00"),
+		e.SourceName, e.SourceApp,
+	}, "\x00"))
 	for _, t := range terms {
 		if !strings.Contains(hay, t) {
 			return false
@@ -438,18 +782,148 @@ func matchesAll(e Entry, terms []string) bool {
 	return true
 }
 
+var webURLPattern = regexp.MustCompile(`https?://[^\s<>"'` + "`" + `]+`)
+
+// ExtractWebURLs returns deduplicated http/https URLs found in an entry's
+// barcodes, main text, or source text.
+func ExtractWebURLs(e Entry) []string {
+	seen := make(map[string]struct{})
+	var out []string
+	add := func(raw string) {
+		raw = strings.TrimSpace(raw)
+		raw = strings.TrimRight(raw, ".,;:!?)]}>\"'。，；：！？）】》")
+		if raw == "" {
+			return
+		}
+		u, err := url.Parse(raw)
+		if err != nil || u.Host == "" {
+			return
+		}
+		scheme := strings.ToLower(u.Scheme)
+		if scheme != "http" && scheme != "https" {
+			return
+		}
+		if _, ok := seen[raw]; ok {
+			return
+		}
+		seen[raw] = struct{}{}
+		out = append(out, raw)
+	}
+	for _, code := range e.Barcodes {
+		add(code)
+	}
+	for _, src := range []string{e.Text, e.SourceText, e.IndexedText} {
+		for _, match := range webURLPattern.FindAllString(src, 8) {
+			add(match)
+		}
+	}
+	return out
+}
+
+// MediaDir returns the on-disk directory for Kairo-managed recording copies.
+func (s *Store) MediaDir() string {
+	return filepath.Join(s.dir, "media")
+}
+
+func (s *Store) copyManagedMedia(srcPath, format string) (string, string, error) {
+	in, err := os.Open(srcPath)
+	if err != nil {
+		return "", "", err
+	}
+	defer func() { _ = in.Close() }()
+	mediaDir := s.MediaDir()
+	if err := os.MkdirAll(mediaDir, 0o700); err != nil {
+		return "", "", err
+	}
+	_ = os.Chmod(mediaDir, 0o700)
+	tmp, err := os.CreateTemp(mediaDir, ".media-*.tmp")
+	if err != nil {
+		return "", "", err
+	}
+	tmpName := tmp.Name()
+	cleanup := func() { _ = tmp.Close(); _ = os.Remove(tmpName) }
+	if err := tmp.Chmod(0o600); err != nil {
+		cleanup()
+		return "", "", err
+	}
+	h := sha256.New()
+	if _, err := io.Copy(io.MultiWriter(tmp, h), io.LimitReader(in, maxManagedMediaFile+1)); err != nil {
+		cleanup()
+		return "", "", err
+	}
+	if err := tmp.Sync(); err != nil {
+		cleanup()
+		return "", "", err
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpName)
+		return "", "", err
+	}
+	sum := hex.EncodeToString(h.Sum(nil))
+	ext := strings.ToLower(filepath.Ext(srcPath))
+	if ext == "" {
+		if strings.EqualFold(format, "GIF") {
+			ext = ".gif"
+		} else {
+			ext = ".mp4"
+		}
+	}
+	dst := filepath.Join(mediaDir, sum+ext)
+	if _, err := os.Stat(dst); err == nil {
+		_ = os.Remove(tmpName)
+		return dst, sum, nil
+	}
+	if err := os.Rename(tmpName, dst); err != nil {
+		_ = os.Remove(tmpName)
+		return "", "", err
+	}
+	return dst, sum, nil
+}
+
 // BlobPath returns the on-disk path of an image blob.
 func (s *Store) BlobPath(hash string) string {
 	return filepath.Join(s.dir, "blobs", hash+".png")
 }
 
+// ThumbPath returns the on-disk path of the pre-generated thumbnail PNG.
+func (s *Store) ThumbPath(hash string) string {
+	return filepath.Join(s.dir, "blobs", hash+".thumb.png")
+}
+
+// CachedThumbnail returns an already-decoded thumbnail from memory without disk I/O.
+func (s *Store) CachedThumbnail(hash string) *image.NRGBA {
+	if s == nil || hash == "" {
+		return nil
+	}
+	return s.thumbs.get(hash)
+}
+
+// CachedPreview returns an already-decoded preview image from memory without disk I/O.
+func (s *Store) CachedPreview(hash string) *image.NRGBA {
+	if s == nil || hash == "" {
+		return nil
+	}
+	return s.previews.get(hash)
+}
+
 // Thumbnail returns a cached downscaled image (longest edge <= 160px).
+// It prefers the pre-generated .thumb.png file on disk to avoid decoding
+// full-resolution Retina screenshots.
 func (s *Store) Thumbnail(hash string) *image.NRGBA {
-	if hash == "" {
+	if s == nil || hash == "" {
 		return nil
 	}
 	if img := s.thumbs.get(hash); img != nil {
 		return img
+	}
+	if data, err := os.ReadFile(s.ThumbPath(hash)); err == nil {
+		if img, _, err := image.Decode(bytes.NewReader(data)); err == nil {
+			thumb := toNRGBA(img)
+			if thumb != nil {
+				s.thumbs.put(hash, thumb)
+				return thumb
+			}
+		}
 	}
 	data, err := os.ReadFile(s.BlobPath(hash))
 	if err != nil {
@@ -462,14 +936,19 @@ func (s *Store) Thumbnail(hash string) *image.NRGBA {
 	thumb := downscale(img, thumbMaxEdge)
 	if thumb != nil {
 		s.thumbs.put(hash, thumb)
+		// Best-effort backfill of .thumb.png so future opens never decode the full blob.
+		var buf bytes.Buffer
+		if png.Encode(&buf, thumb) == nil {
+			_ = os.WriteFile(s.ThumbPath(hash), buf.Bytes(), 0o600)
+		}
 	}
 	return thumb
 }
 
-// Image returns the full-resolution image for preview/paste. Any decoded
-// image type (NRGBA, RGBA, Paletted, YCbCr, …) is converted to *image.NRGBA.
-func (s *Store) Image(hash string) *image.NRGBA {
-	if hash == "" {
+// ImageScaled decodes and downscales an image blob without polluting the UI
+// preview LRU (used by background offline OCR indexing).
+func (s *Store) ImageScaled(hash string, maxEdge int) *image.NRGBA {
+	if s == nil || hash == "" {
 		return nil
 	}
 	data, err := os.ReadFile(s.BlobPath(hash))
@@ -480,10 +959,120 @@ func (s *Store) Image(hash string) *image.NRGBA {
 	if err != nil {
 		return nil
 	}
+	if maxEdge <= 0 {
+		return toNRGBA(img)
+	}
+	return downscale(img, maxEdge)
+}
+
+// PreviewImage returns a downscaled image sized for the preview pane (cached in LRU).
+func (s *Store) PreviewImage(hash string, maxEdge int) *image.NRGBA {
+	if s == nil || hash == "" {
+		return nil
+	}
+	if img := s.previews.get(hash); img != nil {
+		return img
+	}
+	data, err := os.ReadFile(s.BlobPath(hash))
+	if err != nil {
+		return nil
+	}
+	img, _, err := image.Decode(bytes.NewReader(data))
+	if err != nil {
+		return nil
+	}
+	if maxEdge <= 0 {
+		maxEdge = 960
+	}
+	out := downscale(img, maxEdge)
+	if out != nil {
+		s.previews.put(hash, out)
+	}
+	return out
+}
+
+// LoadThumbnailAsync decodes a thumbnail off the UI thread with singleflight deduplication.
+func (s *Store) LoadThumbnailAsync(hash string, onReady func(*image.NRGBA)) {
+	if s == nil || hash == "" || onReady == nil {
+		return
+	}
+	if img := s.thumbs.get(hash); img != nil {
+		onReady(img)
+		return
+	}
+	s.loadAsync("thumb:"+hash, func() *image.NRGBA {
+		return s.Thumbnail(hash)
+	}, onReady)
+}
+
+// LoadPreviewAsync decodes a preview-sized image off the UI thread with singleflight deduplication.
+func (s *Store) LoadPreviewAsync(hash string, maxEdge int, onReady func(*image.NRGBA)) {
+	if s == nil || hash == "" || onReady == nil {
+		return
+	}
+	if img := s.previews.get(hash); img != nil {
+		onReady(img)
+		return
+	}
+	s.loadAsync("preview:"+hash, func() *image.NRGBA {
+		return s.PreviewImage(hash, maxEdge)
+	}, onReady)
+}
+
+func (s *Store) loadAsync(key string, load func() *image.NRGBA, onReady func(*image.NRGBA)) {
+	s.inflightMu.Lock()
+	if wait, exists := s.inflightLoad[key]; exists {
+		s.inflightLoad[key] = append(wait, onReady)
+		s.inflightMu.Unlock()
+		return
+	}
+	s.inflightLoad[key] = []func(*image.NRGBA){onReady}
+	s.inflightMu.Unlock()
+
+	go func() {
+		s.decodeSem <- struct{}{}
+		img := load()
+		<-s.decodeSem
+
+		s.inflightMu.Lock()
+		callbacks := s.inflightLoad[key]
+		delete(s.inflightLoad, key)
+		s.inflightMu.Unlock()
+
+		for _, cb := range callbacks {
+			cb(img)
+		}
+	}()
+}
+
+// Image returns the full-resolution image for preview/paste. Any decoded
+// image type (NRGBA, RGBA, Paletted, YCbCr, …) is converted to *image.NRGBA.
+func (s *Store) Image(hash string) *image.NRGBA {
+	if s == nil || hash == "" {
+		return nil
+	}
+	data, err := os.ReadFile(s.BlobPath(hash))
+	if err != nil {
+		return nil
+	}
+	img, _, err := image.Decode(bytes.NewReader(data))
+	if err != nil {
+		return nil
+	}
+	return toNRGBA(img)
+}
+
+func toNRGBA(img image.Image) *image.NRGBA {
+	if img == nil {
+		return nil
+	}
 	if n, ok := img.(*image.NRGBA); ok {
 		return n
 	}
 	b := img.Bounds()
+	if b.Empty() {
+		return nil
+	}
 	out := image.NewNRGBA(image.Rect(0, 0, b.Dx(), b.Dy()))
 	draw.Draw(out, out.Bounds(), img, b.Min, draw.Src)
 	return out
@@ -491,7 +1080,7 @@ func (s *Store) Image(hash string) *image.NRGBA {
 
 // ImagePNG returns the stored PNG bytes for write-back.
 func (s *Store) ImagePNG(hash string) []byte {
-	if hash == "" {
+	if s == nil || hash == "" {
 		return nil
 	}
 	data, err := os.ReadFile(s.BlobPath(hash))
@@ -507,47 +1096,20 @@ func downscale(img image.Image, maxEdge int) *image.NRGBA {
 	if w <= 0 || h <= 0 {
 		return nil
 	}
-	scale := maxEdge
-	if w > scale || h > scale {
-		if w >= h {
-			scale = maxEdge * h / w
-		} else {
-			scale = maxEdge * w / h
-		}
-		if scale < 1 {
-			scale = 1
-		}
+	if w > maxEdge || h > maxEdge {
 		var dw, dh int
 		if w >= h {
 			dw = maxEdge
-			dh = scale
+			dh = max(1, maxEdge*h/w)
 		} else {
 			dh = maxEdge
-			dw = scale
+			dw = max(1, maxEdge*w/h)
 		}
-		src := image.NewNRGBA(image.Rect(0, 0, w, h))
-		for y := 0; y < h; y++ {
-			for x := 0; x < w; x++ {
-				r, g, bl, a := img.At(b.Min.X+x, b.Min.Y+y).RGBA()
-				src.Pix[y*src.Stride+x*4] = uint8(r >> 8)
-				src.Pix[y*src.Stride+x*4+1] = uint8(g >> 8)
-				src.Pix[y*src.Stride+x*4+2] = uint8(bl >> 8)
-				src.Pix[y*src.Stride+x*4+3] = uint8(a >> 8)
-			}
-		}
-		return capture.ResizeImage(src, dw, dh)
+		out := image.NewNRGBA(image.Rect(0, 0, dw, dh))
+		xdraw.ApproxBiLinear.Scale(out, out.Bounds(), img, b, draw.Src, nil)
+		return out
 	}
-	out := image.NewNRGBA(image.Rect(0, 0, w, h))
-	for y := 0; y < h; y++ {
-		for x := 0; x < w; x++ {
-			r, g, bl, a := img.At(b.Min.X+x, b.Min.Y+y).RGBA()
-			out.Pix[y*out.Stride+x*4] = uint8(r >> 8)
-			out.Pix[y*out.Stride+x*4+1] = uint8(g >> 8)
-			out.Pix[y*out.Stride+x*4+2] = uint8(bl >> 8)
-			out.Pix[y*out.Stride+x*4+3] = uint8(a >> 8)
-		}
-	}
-	return out
+	return toNRGBA(img)
 }
 
 // --- persistence ---------------------------------------------------------
@@ -677,24 +1239,62 @@ func (s *Store) writeBlobLocked(hash string, data []byte) error {
 
 func (s *Store) gcBlobsLocked() {
 	refs := make(map[string]int)
+	mediaRefs := make(map[string]int)
 	for _, e := range s.entries {
 		if e.BlobHash != "" {
 			refs[e.BlobHash]++
 		}
+		if e.ManagedMedia && e.FilePath != "" {
+			mediaRefs[filepath.Base(e.FilePath)]++
+		}
 	}
-	files, err := os.ReadDir(filepath.Join(s.dir, "blobs"))
-	if err != nil {
-		return
-	}
-	for _, f := range files {
-		name := f.Name()
-		if strings.HasSuffix(name, ".png") {
-			hash := strings.TrimSuffix(name, ".png")
-			hash = strings.TrimSuffix(hash, ".thumb")
-			if refs[hash] == 0 {
-				_ = os.Remove(filepath.Join(s.dir, "blobs", name))
+	if files, err := os.ReadDir(filepath.Join(s.dir, "blobs")); err == nil {
+		for _, f := range files {
+			name := f.Name()
+			if strings.HasSuffix(name, ".png") {
+				hash := strings.TrimSuffix(name, ".png")
+				hash = strings.TrimSuffix(hash, ".thumb")
+				if refs[hash] == 0 {
+					_ = os.Remove(filepath.Join(s.dir, "blobs", name))
+				}
 			}
 		}
+	}
+	if files, err := os.ReadDir(s.MediaDir()); err == nil {
+		for _, f := range files {
+			if f.IsDir() || strings.HasPrefix(f.Name(), ".") {
+				continue
+			}
+			if mediaRefs[f.Name()] == 0 {
+				_ = os.Remove(filepath.Join(s.MediaDir(), f.Name()))
+			}
+		}
+	}
+}
+
+func (s *Store) evictManagedMediaLocked() {
+	var total int64
+	for _, e := range s.entries {
+		if e.ManagedMedia && e.FileSize > 0 {
+			total += e.FileSize
+		}
+	}
+	if total <= maxManagedMediaSum {
+		return
+	}
+	changed := false
+	for i := len(s.entries) - 1; i >= 0 && total > maxManagedMediaSum; i-- {
+		e := s.entries[i]
+		if e.Pinned || !e.ManagedMedia {
+			continue
+		}
+		total -= e.FileSize
+		s.entries = append(s.entries[:i], s.entries[i+1:]...)
+		changed = true
+	}
+	if changed {
+		s.rebuildLocked()
+		s.gcBlobsLocked()
 	}
 }
 

@@ -139,6 +139,8 @@ func NewCoordinator(cfg Config, bundles ...*i18n.Manager) *Coordinator {
 	c.history = capture.NewHistory(10)
 	c.history.Configure(!cfg.Capture.DisableHistory, cfg.Capture.HistoryMiB<<20)
 	c.initClipboardHistory(cfg)
+	bridge.SetRecordingExportedCallback(c.recordRecordingHistory)
+	go bridge.WarmupOCR()
 	go cleanTemporaryCopies(temporaryPNGDir(), time.Now())
 	if cfg.Output.AdaptiveClipboard {
 		bridge.SetClipboardProjection(temporaryPNGDir())
@@ -162,7 +164,7 @@ func NewCoordinator(cfg Config, bundles ...*i18n.Manager) *Coordinator {
 			}
 		},
 		OnCopy: func(text string) {
-			if err := bridge.ClipboardWriteText(c.ctx, text); err != nil {
+			if err := c.copyTextInternal(text); err != nil {
 				c.reportStatusKey(i18n.TrayStatusActionFailed)
 			}
 		},
@@ -220,6 +222,7 @@ func (c *Coordinator) Close() {
 	}
 	_ = bridge.LivePinCloseAll()
 	_ = bridge.SetLivePinCallbacks(nil, nil)
+	bridge.SetRecordingExportedCallback(nil)
 	c.closeOverlays()
 }
 
@@ -652,6 +655,7 @@ func (c *Coordinator) handleSelection(sel capture.Selection, action selectionAct
 		case actionShelf:
 			mygo.RunOnMain(func() { c.addShelf(img) })
 		case actionPin:
+			c.recordScreenshotHistory(img, "pin")
 			mygo.RunOnMain(func() {
 				if c.ctx.Err() == nil {
 					c.createPin(sel, img)
@@ -672,6 +676,7 @@ func (c *Coordinator) handleSelection(sel capture.Selection, action selectionAct
 			if !copied {
 				c.reportStatusKey(i18n.TrayStatusActionFailed)
 			} else {
+				c.recordScreenshotHistory(img, "capture")
 				c.reportStatusKey(i18n.TrayStatusImageCopied)
 				if feedback != nil {
 					feedback("")
@@ -784,6 +789,7 @@ func (c *Coordinator) saveWithDialog(img *image.NRGBA, feedback func(string)) {
 		c.reportStatusKey(i18n.TrayStatusActionFailed)
 		return
 	}
+	c.recordScreenshotHistory(img, "save")
 	if cfg.Output.ShowNotification {
 		c.reportStatusKey(i18n.TrayStatusImageSaved)
 	}
@@ -873,6 +879,7 @@ func (c *Coordinator) handleLongCapture(sel capture.Selection) {
 			c.reportStatusKey(i18n.TrayStatusActionFailed)
 			return
 		}
+		c.recordScreenshotHistory(img, "longshot")
 		if sel.Watermark != nil {
 			sel.Watermark = nil
 			img = sel.Render()
@@ -900,7 +907,7 @@ func (c *Coordinator) pinCallbacks() pin.Callbacks {
 				return
 			}
 			go func() {
-				if err := bridge.ClipboardWriteText(c.ctx, text); err != nil {
+				if err := c.copyTextInternal(text); err != nil {
 					return
 				}
 				bridge.ShowToast(0, c.bundle.TNow(i18n.ToastOCRCopied), false)
@@ -1064,7 +1071,7 @@ func (c *Coordinator) scanQR(img *image.NRGBA, display int64) {
 	c.panel.SetPhase(gen, loader.StateWorking, tr(i18n.PanelRecognizing))
 	go func() {
 		defer c.panel.Finish(gen)
-		res, err := bridge.RecognizeImage(ctx, img)
+		res, err := bridge.RecognizeBarcodes(ctx, img)
 		if ctx.Err() != nil {
 			return
 		}
@@ -1078,6 +1085,7 @@ func (c *Coordinator) scanQR(img *image.NRGBA, display int64) {
 		}
 		c.panel.SetBarcodes(gen, res.Barcodes)
 		c.panel.SetPhase(gen, loader.StateDone, tr(i18n.PanelDone))
+		c.recordOCRHistory(img, strings.Join(res.Barcodes, "\n"), res.Barcodes, EngineSystem, true)
 	}()
 }
 
@@ -1116,6 +1124,7 @@ func (c *Coordinator) runOCR(img *image.NRGBA, request ocrRequest) {
 			}
 			c.panel.SetOCRText(gen, cfg.OCREngine, text)
 			c.panel.SetPhase(gen, loader.StateDone, c.bundle.TNow(i18n.PanelDone))
+			c.recordOCRHistory(img, text, nil, cfg.OCREngine, false)
 		}
 		if cfg.OCREngine != "" && cfg.OCREngine != EngineSystem {
 			c.panel.SetPhase(gen, loader.StateThinking, c.bundle.TNow(i18n.PanelThinking))
@@ -1153,6 +1162,7 @@ func (c *Coordinator) runOCR(img *image.NRGBA, request ocrRequest) {
 		}
 		c.panel.SetVisionResult(gen, img, res, cfg.OCREngine)
 		c.panel.SetPhase(gen, loader.StateDone, c.bundle.TNow(i18n.PanelDone))
+		c.recordOCRHistory(img, formatOCRText(res), res.Barcodes, cfg.OCREngine, false)
 	}()
 }
 
@@ -1295,7 +1305,11 @@ func (c *Coordinator) translateSession(req intel.TranslationRequest, display int
 	if refresh {
 		session.Forget(req.Text, card.ID, requested)
 	}
-	go c.runTranslation(ctx, gen, req.Text, requested, card.ID, session.Wrap(card.ID, provider))
+	engineLabel := card.Provider
+	if card.Name != "" {
+		engineLabel = card.Provider + " / " + card.Name
+	}
+	go c.runTranslation(ctx, gen, req.Text, req.SourceLang, requested, card.ID, engineLabel, session.Wrap(card.ID, provider))
 }
 
 func useEnglishDictionary(req intel.TranslationRequest) bool {
@@ -1378,7 +1392,7 @@ func (cfg Config) translationModel(ref string) (AIProvider, ProviderModel, bool)
 	return AIProvider{}, ProviderModel{}, false
 }
 
-func (c *Coordinator) runTranslation(ctx context.Context, gen uint64, text string, requested translate.Language, modelRef string, provider translate.TranslateProvider) {
+func (c *Coordinator) runTranslation(ctx context.Context, gen uint64, text string, sourceLang, requested translate.Language, modelRef, engineLabel string, provider translate.TranslateProvider) {
 	started := time.Now()
 	result, err := provider.Translate(ctx, text, requested, func(delta string) error {
 		c.panel.Append(gen, delta)
@@ -1398,6 +1412,11 @@ func (c *Coordinator) runTranslation(ctx context.Context, gen uint64, text strin
 		status = c.bundle.TNow(i18n.SystemDictionary)
 	}
 	c.panel.FinishTranslation(gen, status, false, false)
+	detected := string(sourceLang)
+	if sourceLang.IsAuto() || detected == "" {
+		detected = string(translate.DetectLanguage(text))
+	}
+	c.recordTranslationHistory(text, result.Text, detected, string(requested), engineLabel)
 }
 
 func translationError(err error) i18n.Key {
@@ -1441,10 +1460,11 @@ func (c *Coordinator) silentOCR(img *image.NRGBA, displayID uint32) {
 		c.reportStatusKey(i18n.TrayStatusNoText)
 		return
 	}
-	if err := bridge.ClipboardWriteText(c.ctx, text); err != nil {
+	if err := c.copyTextInternal(text); err != nil {
 		c.reportStatusKey(i18n.TrayStatusActionFailed)
 		return
 	}
+	c.recordOCRHistory(img, text, res.Barcodes, EngineSystem, false)
 	if c.ctx.Err() == nil {
 		bridge.ShowToast(displayID, c.bundle.TNow(i18n.ToastOCRCopied), false)
 	}
@@ -1592,6 +1612,7 @@ func (c *Coordinator) runActionMessages(act ai.Action, source string, images []s
 			{Role: "user", Content: source, Images: images},
 		}
 		firstDelta := true
+		var full strings.Builder
 		err := client.StreamChat(ctx, messages, func(delta string) error {
 			if ctxErr := ctx.Err(); ctxErr != nil {
 				return ctxErr
@@ -1600,6 +1621,7 @@ func (c *Coordinator) runActionMessages(act ai.Action, source string, images []s
 				firstDelta = false
 				c.panel.SetPhase(gen, loader.StateWorking, c.bundle.TNow(i18n.PanelGenerating))
 			}
+			full.WriteString(delta)
 			c.panel.Append(gen, delta)
 			return nil
 		})
@@ -1611,6 +1633,7 @@ func (c *Coordinator) runActionMessages(act ai.Action, source string, images []s
 			return
 		}
 		c.panel.SetPhase(gen, loader.StateDone, c.bundle.TNow(i18n.PanelDone))
+		c.recordAIHistory(act, source, nil, full.String(), c.modelDisplayLabel(cfg, cfg.DefaultTextModel, false))
 	}()
 }
 
@@ -1645,6 +1668,7 @@ func (c *Coordinator) streamImageAction(act ai.Action, img *image.NRGBA) {
 			{Role: "user", Content: "Analyze this screen selection.", Images: []string{b64}},
 		}
 		firstDelta := true
+		var full strings.Builder
 		err := client.StreamChat(ctx, messages, func(delta string) error {
 			if ctxErr := ctx.Err(); ctxErr != nil {
 				return ctxErr
@@ -1653,6 +1677,7 @@ func (c *Coordinator) streamImageAction(act ai.Action, img *image.NRGBA) {
 				firstDelta = false
 				c.panel.SetPhase(gen, loader.StateWorking, c.bundle.TNow(i18n.PanelGenerating))
 			}
+			full.WriteString(delta)
 			c.panel.Append(gen, delta)
 			return nil
 		})
@@ -1664,6 +1689,7 @@ func (c *Coordinator) streamImageAction(act ai.Action, img *image.NRGBA) {
 			return
 		}
 		c.panel.SetPhase(gen, loader.StateDone, c.bundle.TNow(i18n.PanelDone))
+		c.recordAIHistory(act, "", img, full.String(), c.modelDisplayLabel(cfg, cfg.DefaultVisionModel, true))
 	}()
 }
 
@@ -1715,6 +1741,7 @@ func (c *Coordinator) analyzeImage(img *image.NRGBA, display int64) {
 			{Role: "user", Content: "Analyze this screen selection.", Images: []string{b64}},
 		}
 		firstDelta := true
+		var full strings.Builder
 		err := client.StreamChat(ctx, messages, func(delta string) error {
 			if ctxErr := ctx.Err(); ctxErr != nil {
 				return ctxErr
@@ -1723,6 +1750,7 @@ func (c *Coordinator) analyzeImage(img *image.NRGBA, display int64) {
 				firstDelta = false
 				c.panel.SetPhase(gen, loader.StateWorking, c.bundle.TNow(i18n.PanelGenerating))
 			}
+			full.WriteString(delta)
 			c.panel.Append(gen, delta)
 			return nil
 		})
@@ -1734,6 +1762,7 @@ func (c *Coordinator) analyzeImage(img *image.NRGBA, display int64) {
 			return
 		}
 		c.panel.SetPhase(gen, loader.StateDone, c.bundle.TNow(i18n.PanelDone))
+		c.recordAIHistory(ai.Action{ID: "screenshot-ai", Name: title}, "", img, full.String(), c.modelDisplayLabel(cfg, cfg.DefaultVisionModel, true))
 	}()
 }
 

@@ -73,3 +73,16 @@ type ClipboardSnapshot struct {
 	Text        string `json:"text,omitempty"`
 	ImageBase64 string `json:"imageBase64,omitempty"`
 }
+
+// RecordingExportPayload describes a completed MP4 or GIF clip export from
+// the native recording editor.
+type RecordingExportPayload struct {
+	FilePath    string  `json:"filePath"`
+	Format      string  `json:"format"`
+	DurationSec float64 `json:"durationSec"`
+	Width       int     `json:"width"`
+	Height      int     `json:"height"`
+	FileSize    int64   `json:"fileSize"`
+	CopyMedia   bool    `json:"copyMedia"`
+	CoverBase64 string  `json:"coverBase64,omitempty"`
+}

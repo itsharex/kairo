@@ -61,7 +61,7 @@ func TestTrayMenuSlimNineItems(t *testing.T) {
 		t.Fatalf("record-area label = %q, want 录屏", got)
 	}
 	// Core entries keep their order.
-	core := []string{"capture", "pin-clipboard", "ocr", "record-area", "clipboard-history", "shelf", "live-pin", "preferences", "quit"}
+	core := []string{"capture", "pin-clipboard", "ocr", "record-area", "clipboard-history", "live-pin", "preferences", "quit"}
 	idx := 0
 	for _, id := range ids {
 		if idx < len(core) && id == core[idx] {

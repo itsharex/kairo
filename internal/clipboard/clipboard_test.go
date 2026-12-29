@@ -423,3 +423,221 @@ func TestFolderURLTrailingSlashName(t *testing.T) {
 		t.Fatalf("folder name search = %d, want 1", len(got))
 	}
 }
+
+func TestUnifiedHistoryRecordsCrossKindPinAndMediaGC(t *testing.T) {
+	dir := t.TempDir()
+	key := testKey(t)
+	s := open(t, dir, key, Options{Key: key})
+
+	img := pngBytes(t, 24, 16, color.NRGBA{R: 12, G: 120, B: 240, A: 255})
+	shot, ok := s.AddRecord(Record{Kind: KindImage, ImagePNG: img, Origin: "pin"})
+	if !ok || shot.Width != 24 || shot.Height != 16 {
+		t.Fatalf("screenshot record failed: ok=%v entry=%+v", ok, shot)
+	}
+	// Duplicate screenshot from another origin deduplicates into one entry.
+	shot2, ok := s.AddRecord(Record{Kind: KindImage, ImagePNG: img, Origin: "save"})
+	if !ok || shot2.ID != shot.ID || len(s.Search("image", "")) != 1 {
+		t.Fatalf("screenshot dedupe failed: id1=%s id2=%s count=%d", shot.ID, shot2.ID, len(s.Search("image", "")))
+	}
+
+	qr, ok := s.AddRecord(Record{
+		Kind:     KindOCR,
+		Title:    "扫码",
+		Text:     "https://example.com/docs",
+		Barcodes: []string{"https://example.com/docs"},
+		IsQR:     true,
+		Engine:   "Apple Vision",
+		ImagePNG: img,
+	})
+	if !ok || !qr.IsQR {
+		t.Fatalf("qr ocr record failed: %+v", qr)
+	}
+	tr1, ok := s.AddRecord(Record{
+		Kind:       KindTranslate,
+		SourceText: "Hello world",
+		Text:       "你好世界",
+		SourceLang: "en",
+		TargetLang: "zh-CN",
+		Engine:     "Apple",
+	})
+	if !ok {
+		t.Fatal("translate record failed")
+	}
+	// Retranslating same source+target+engine updates in place.
+	tr2, ok := s.AddRecord(Record{
+		Kind:       KindTranslate,
+		SourceText: "Hello world",
+		Text:       "你好，世界",
+		SourceLang: "en",
+		TargetLang: "zh-CN",
+		Engine:     "Apple",
+	})
+	if !ok || tr2.ID != tr1.ID || tr2.Text != "你好，世界" || len(s.Search("translate", "")) != 1 {
+		t.Fatalf("translate update dedupe failed: %+v", tr2)
+	}
+
+	aiRec, ok := s.AddRecord(Record{
+		Kind:       KindAI,
+		Title:      "润色",
+		ActionID:   "polish",
+		SourceText: "你好世界",
+		Text:       "你好，世界！",
+		Engine:     "OpenAI / gpt-4o-mini",
+	})
+	if !ok {
+		t.Fatal("ai record failed")
+	}
+	spRec, ok := s.AddRecord(Record{
+		Kind:       KindSpeech,
+		Text:       "朗读测试文本",
+		TargetLang: "zh-CN",
+		Engine:     "edge",
+		Voice:      "zh-CN-XiaoxiaoNeural",
+	})
+	if !ok {
+		t.Fatal("speech record failed")
+	}
+
+	// Recording with managed media copy.
+	tmpClip := filepath.Join(t.TempDir(), "clip.mp4")
+	if err := os.WriteFile(tmpClip, []byte("fake-mp4-bytes"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	rec, ok := s.AddRecord(Record{
+		Kind:        KindRecording,
+		Title:       "Clip.mp4",
+		FilePath:    tmpClip,
+		CopyMedia:   true,
+		Format:      "MP4",
+		DurationSec: 4.5,
+		Width:       1280,
+		Height:      720,
+		ImagePNG:    img,
+	})
+	if !ok || !rec.ManagedMedia || rec.FilePath == tmpClip {
+		t.Fatalf("managed recording failed: %+v", rec)
+	}
+	if _, err := os.Stat(rec.FilePath); err != nil {
+		t.Fatalf("managed media copy missing: %v", err)
+	}
+
+	// Cross-kind pinning.
+	s.SetPinned(qr.ID, true)
+	s.SetPinned(aiRec.ID, true)
+	s.SetPinned(spRec.ID, true)
+	pinned := s.Search("pinned", "")
+	if len(pinned) != 3 {
+		t.Fatalf("expected 3 cross-kind pinned entries, got %d", len(pinned))
+	}
+
+	// Deleting managed recording cleans up its copied media file.
+	managedPath := rec.FilePath
+	if !s.Delete(rec.ID) {
+		t.Fatal("delete recording failed")
+	}
+	if _, err := os.Stat(managedPath); !os.IsNotExist(err) {
+		t.Fatalf("managed media file leaked after delete: %v", err)
+	}
+}
+
+func TestExtractWebURLs(t *testing.T) {
+	urls := ExtractWebURLs(Entry{
+		Kind:     KindOCR,
+		Barcodes: []string{"https://kairo.app/download"},
+		Text:     "Visit https://example.com/path?a=1, or http://docs.example.org/guide).",
+	})
+	want := []string{"https://kairo.app/download", "https://example.com/path?a=1", "http://docs.example.org/guide"}
+	if len(urls) != len(want) {
+		t.Fatalf("got %v, want %v", urls, want)
+	}
+	for i := range want {
+		if urls[i] != want[i] {
+			t.Fatalf("urls[%d] = %q, want %q", i, urls[i], want[i])
+		}
+	}
+}
+
+func TestAsyncThumbnailAndPreviewLazyLoad(t *testing.T) {
+	dir := t.TempDir()
+	key := testKey(t)
+	s := open(t, dir, key, Options{Key: key})
+
+	img := pngBytes(t, 1200, 800, color.NRGBA{R: 40, G: 180, B: 90, A: 255})
+	entry, ok := s.AddRecord(Record{Kind: KindImage, ImagePNG: img, Origin: "capture"})
+	if !ok || entry.BlobHash == "" {
+		t.Fatal("failed to add image record")
+	}
+	// Pre-generated .thumb.png must exist on disk.
+	if _, err := os.Stat(s.ThumbPath(entry.BlobHash)); err != nil {
+		t.Fatalf("missing thumb file: %v", err)
+	}
+	// Reopen store with cold memory caches.
+	s2 := open(t, dir, key, Options{Key: key})
+	if s2.CachedThumbnail(entry.BlobHash) != nil || s2.CachedPreview(entry.BlobHash) != nil {
+		t.Fatal("expected cold memory caches on reopened store")
+	}
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+	var thumb, preview *image.NRGBA
+	s2.LoadThumbnailAsync(entry.BlobHash, func(im *image.NRGBA) {
+		thumb = im
+		wg.Done()
+	})
+	s2.LoadPreviewAsync(entry.BlobHash, 480, func(im *image.NRGBA) {
+		preview = im
+		wg.Done()
+	})
+	wg.Wait()
+	if thumb == nil || max(thumb.Rect.Dx(), thumb.Rect.Dy()) > thumbMaxEdge {
+		t.Fatalf("bad lazy thumb: %v", thumb)
+	}
+	if preview == nil || max(preview.Rect.Dx(), preview.Rect.Dy()) > 480 {
+		t.Fatalf("bad lazy preview: %v", preview)
+	}
+	if s2.CachedThumbnail(entry.BlobHash) == nil || s2.CachedPreview(entry.BlobHash) == nil {
+		t.Fatal("expected caches populated after async load")
+	}
+}
+
+func TestScreenshotOfflineTextIndexSearchAndURLs(t *testing.T) {
+	dir := t.TempDir()
+	key := testKey(t)
+	s := open(t, dir, key, Options{Key: key})
+
+	imgA := pngBytes(t, 40, 20, color.NRGBA{R: 10, G: 20, B: 30, A: 255})
+	imgB := pngBytes(t, 40, 20, color.NRGBA{R: 40, G: 50, B: 60, A: 255})
+	a, _ := s.AddRecord(Record{Kind: KindImage, ImagePNG: imgA, Origin: "capture"})
+	b, _ := s.AddRecord(Record{Kind: KindImage, ImagePNG: imgB, Origin: "capture"})
+
+	pending := s.PendingImageIndexIDs(10)
+	if len(pending) != 2 {
+		t.Fatalf("expected 2 pending images, got %v", pending)
+	}
+	if !s.SetIndexedText(a.ID, "Connection refused at https://status.kairo.app/v1 错误码 502") {
+		t.Fatal("SetIndexedText failed")
+	}
+	// Pure graphic with no text still marks TextIndexed so it is not rescanned.
+	if !s.SetIndexedText(b.ID, "") {
+		t.Fatal("SetIndexedText empty failed")
+	}
+	if len(s.PendingImageIndexIDs(10)) != 0 {
+		t.Fatal("expected 0 pending images after indexing")
+	}
+	// Order must stay newest-first (b before a).
+	entries := s.Entries()
+	if entries[0].ID != b.ID || entries[1].ID != a.ID {
+		t.Fatalf("indexing changed entry order: %+v", entries)
+	}
+
+	// Reopen from encrypted disk and search by indexed text.
+	s2 := open(t, dir, key, Options{Key: key})
+	hits := s2.Search("image", "错误码 502")
+	if len(hits) != 1 || hits[0].ID != a.ID {
+		t.Fatalf("screenshot text search mismatch: %+v", hits)
+	}
+	urls := ExtractWebURLs(hits[0])
+	if len(urls) != 1 || urls[0] != "https://status.kairo.app/v1" {
+		t.Fatalf("expected URL extracted from indexed screenshot text, got %v", urls)
+	}
+}

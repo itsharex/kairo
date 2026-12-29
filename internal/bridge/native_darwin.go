@@ -62,6 +62,8 @@ type nativeLibrary struct {
 
 	captureDisplay         nativeCaptureDisplayFunc
 	recordArea             func(uint32, int32, int32, int32, int32, float64, int32, uintptr, string)
+	setRecordingExported   func(uintptr)
+	openFile               func(unsafe.Pointer) int32
 	focusRecording         func() int32
 	readImageFile          func(string, int, *int32, *int32) unsafe.Pointer
 	captureWindow          func(uint32, float64, float64, int32, *int32, *int32) unsafe.Pointer
@@ -70,6 +72,8 @@ type nativeLibrary struct {
 	freeString             nativeFreeStringFunc
 	ocrRecognize           nativeOCRRecognizeFunc
 	ocrCode                nativeOCRRecognizeFunc
+	ocrBarcodes            nativeOCRRecognizeFunc
+	ocrWarmup              func()
 	copySelectedText       nativeCopySelectedTextFunc
 	replaceSelection       func(uint64, unsafe.Pointer, unsafe.Pointer) int32
 	permissionStatus       nativePermissionStatusFunc
@@ -203,6 +207,15 @@ func bindNativeSymbols(lib *nativeLibrary, handle uintptr) (err error) {
 	purego.RegisterLibFunc(&lib.showCopyToast, handle, "kairo_show_copy_toast")
 	purego.RegisterLibFunc(&lib.showWarningToast, handle, "kairo_show_warning_toast")
 	purego.RegisterLibFunc(&lib.scrollOutline, handle, "kairo_scroll_outline")
+	// Optional newer exports are registered defensively so older dylibs still load.
+	registerOptional := func(fn any, name string) {
+		defer func() { _ = recover() }()
+		purego.RegisterLibFunc(fn, handle, name)
+	}
+	registerOptional(&lib.setRecordingExported, "kairo_set_recording_exported_callback")
+	registerOptional(&lib.openFile, "kairo_open_file")
+	registerOptional(&lib.ocrBarcodes, "kairo_ocr_barcodes")
+	registerOptional(&lib.ocrWarmup, "kairo_ocr_warmup")
 	return nil
 }
 
@@ -364,6 +377,125 @@ var recordingFrame = purego.NewCallback(func(buf unsafe.Pointer, w, h int32) int
 	return 1
 })
 
+var recordingExportMu sync.RWMutex
+var onRecordingExported func(RecordingExportPayload)
+var recordingExportTrampoline = purego.NewCallback(func(raw unsafe.Pointer) uintptr {
+	if raw == nil {
+		return 0
+	}
+	// Read C string without freeing (Swift owns the temporary withCString buffer).
+	var buf []byte
+	for i := 0; ; i++ {
+		b := *(*byte)(unsafe.Add(raw, i))
+		if b == 0 {
+			break
+		}
+		buf = append(buf, b)
+	}
+	var payload RecordingExportPayload
+	if err := json.Unmarshal(buf, &payload); err != nil {
+		return 0
+	}
+	recordingExportMu.RLock()
+	fn := onRecordingExported
+	recordingExportMu.RUnlock()
+	if fn != nil {
+		go fn(payload)
+	}
+	return 0
+})
+
+// SetRecordingExportedCallback installs or clears the callback fired whenever
+// a screen recording / clip export succeeds.
+func SetRecordingExportedCallback(fn func(RecordingExportPayload)) {
+	recordingExportMu.Lock()
+	onRecordingExported = fn
+	recordingExportMu.Unlock()
+	lib, err := loadNativeLibrary()
+	if err != nil || lib.setRecordingExported == nil {
+		return
+	}
+	var ptr uintptr
+	if fn != nil {
+		ptr = recordingExportTrampoline
+	}
+	lib.setRecordingExported(ptr)
+}
+
+// OpenFile opens a local file with its default macOS application.
+func OpenFile(path string) error {
+	if strings.TrimSpace(path) == "" {
+		return errors.New("open file: empty path")
+	}
+	lib, err := loadNativeLibrary()
+	if err != nil {
+		return err
+	}
+	if lib.openFile == nil {
+		return errors.New("open file: unavailable")
+	}
+	cPath := append([]byte(path), 0)
+	rc := lib.openFile(unsafe.Pointer(&cPath[0]))
+	runtime.KeepAlive(cPath)
+	if rc != 0 {
+		return errors.New("open file failed")
+	}
+	return nil
+}
+
+// WarmupOCR triggers a lightweight background Vision warm-up to reduce first-use latency.
+func WarmupOCR() {
+	lib, err := loadNativeLibrary()
+	if err != nil || lib.ocrWarmup == nil {
+		return
+	}
+	lib.ocrWarmup()
+}
+
+// RecognizeBarcodes runs barcode-only detection when supported by the native library,
+// falling back to full recognition otherwise.
+func RecognizeBarcodes(ctx context.Context, img *image.NRGBA) (OCRResult, error) {
+	if err := ctx.Err(); err != nil {
+		return OCRResult{}, err
+	}
+	if img == nil || img.Rect.Empty() {
+		return OCRResult{}, errors.New("ocr failed: empty image")
+	}
+	lib, err := loadNativeLibrary()
+	if err != nil {
+		return OCRResult{}, err
+	}
+	if lib.ocrBarcodes == nil {
+		return visionText(ctx, img, false)
+	}
+	tight := tightNRGBA(img)
+	w := tight.Rect.Dx()
+	h := tight.Rect.Dy()
+	data := tight.Pix
+	var outJSON unsafe.Pointer
+	var errPtr unsafe.Pointer
+	rc := lib.ocrBarcodes(
+		unsafe.Pointer(&data[0]),
+		int32(w),
+		int32(h),
+		unsafe.Pointer(&outJSON),
+		unsafe.Pointer(&errPtr),
+	)
+	runtime.KeepAlive(tight)
+	if errPtr != nil {
+		return OCRResult{}, takeNativeError(lib, errPtr)
+	}
+	if rc != 0 || outJSON == nil {
+		return OCRResult{}, errors.New("ocr barcode scan failed")
+	}
+	raw := takeCString(lib, outJSON)
+	var result OCRResult
+	if err := json.Unmarshal([]byte(raw), &result); err != nil {
+		return OCRResult{}, errors.New("ocr failed: invalid response")
+	}
+	return result, nil
+}
+
 // RecordArea opens a local preview/record control. Display zero disposes
 // of an active session at application shutdown.
 func RecordArea(display uint32, area image.Rectangle, scale float64, chinese bool, pin func(*image.NRGBA) bool, path string) error {
@@ -451,9 +583,9 @@ func RecognizedText(ctx context.Context, img *image.NRGBA) (OCRResult, error) {
 
 // RecognizeCode keeps the same strip geometry but disables Vision dictionary correction.
 func RecognizeCode(ctx context.Context, img *image.NRGBA) (OCRResult, error) {
-	return recognizeStrips(ctx, img, func(ctx context.Context, part *image.NRGBA) (OCRResult, error) {
+	return recognizeStripsWithOverview(ctx, img, func(ctx context.Context, part *image.NRGBA) (OCRResult, error) {
 		return visionText(ctx, part, true)
-	})
+	}, RecognizeBarcodes)
 }
 
 func visionText(ctx context.Context, img *image.NRGBA, code bool) (OCRResult, error) {
@@ -511,7 +643,7 @@ func visionText(ctx context.Context, img *image.NRGBA, code bool) (OCRResult, er
 
 // RecognizeImage keeps the geometry of very long screenshots in source coordinates.
 func RecognizeImage(ctx context.Context, img *image.NRGBA) (OCRResult, error) {
-	return recognizeStrips(ctx, img, RecognizedText)
+	return recognizeStripsWithOverview(ctx, img, RecognizedText, RecognizeBarcodes)
 }
 
 func EncodeHEIC(img *image.NRGBA, quality int) ([]byte, error) {

@@ -42,7 +42,6 @@ var ShortcutFieldOrder = []ShortcutField{
 	ShortcutOCR,
 	ShortcutRecordArea,
 	ShortcutClipboardHistory,
-	ShortcutShelf,
 	ShortcutScreenshotTranslate,
 	ShortcutGrabTranslate,
 	ShortcutSilentOCR,

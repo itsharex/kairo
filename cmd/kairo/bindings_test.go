@@ -62,7 +62,7 @@ func TestRegistrationPreservesLiveKeys(t *testing.T) {
 
 func TestOptionalAndCustomKeys(t *testing.T) {
 	sc := app.DefaultShortcuts()
-	sc.Shelf = "Alt+9"
+	sc.LongShot = "Alt+9"
 	sc.RecordArea = "Alt+R"
 	keys := desiredBindings(&app.Coordinator{}, sc, []ai.Action{{ID: "notes", SupportsText: true, Shortcut: "Option+J"}, {ID: "image", SupportsImage: true, Shortcut: "Alt+K"}})
 	if keys[""] != nil || keys["Alt+9"] == nil || keys["Alt+R"] == nil || keys["Alt+J"] == nil || keys["Alt+K"] != nil {

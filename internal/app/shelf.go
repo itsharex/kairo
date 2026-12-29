@@ -66,7 +66,13 @@ func (c *Coordinator) centeredPin(img *image.NRGBA) *pin.Pin {
 }
 
 func (c *Coordinator) addShelf(img *image.NRGBA) {
-	if c.ctx.Err() != nil {
+	if c.ctx.Err() != nil || img == nil {
+		return
+	}
+	c.initClipboardHistory(c.Config())
+	if c.historyStoreForWrite() != nil {
+		c.ShowHistoryTab("image")
+		go c.recordScreenshotHistory(img, "shelf")
 		return
 	}
 	if !c.history.Store(img) {
@@ -128,6 +134,10 @@ type shelfActions struct {
 }
 
 func (c *Coordinator) ShowShelf() {
+	c.ShowHistoryTab("image")
+}
+
+func (c *Coordinator) ShowLegacyShelf() {
 	if c.shelfWindow != nil {
 		c.refreshShelf()
 		c.shelfWindow.Show()

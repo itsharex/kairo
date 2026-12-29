@@ -45,6 +45,7 @@ func (c *Coordinator) scanBatch(count int, load func(context.Context, int) (*ima
 	go func() {
 		defer c.panel.Finish(gen)
 		failed := false
+		var combined strings.Builder
 		for i := 0; i < count; i++ {
 			if ctx.Err() != nil {
 				return
@@ -64,6 +65,11 @@ func (c *Coordinator) scanBatch(count int, load func(context.Context, int) (*ima
 				text = tr(i18n.PanelOCRFailed)
 			} else if strings.TrimSpace(text) == "" {
 				text = tr(i18n.PanelNoText)
+			} else {
+				if combined.Len() > 0 {
+					combined.WriteString("\n\n---\n\n")
+				}
+				combined.WriteString(text)
 			}
 			c.panel.Append(gen, fmt.Sprintf("[%d/%d]\n%s\n\n", i+1, count, text))
 		}
@@ -71,6 +77,9 @@ func (c *Coordinator) scanBatch(count int, load func(context.Context, int) (*ima
 			c.panel.SetPhase(gen, loader.StateError, tr(i18n.ReviewScan))
 		} else {
 			c.panel.SetPhase(gen, loader.StateDone, tr(i18n.PanelDone))
+		}
+		if strings.TrimSpace(combined.String()) != "" {
+			c.recordOCRHistory(nil, combined.String(), nil, EngineSystem, false)
 		}
 	}()
 }

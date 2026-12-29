@@ -348,7 +348,6 @@ func buildTrayMenu(coord *app.Coordinator, settingsWin *settings.Window, bundle 
 		item("record-area", i18n.TrayRecord, sc.RecordArea, coord.StartRecording),
 		mygo.Separator(),
 		item("clipboard-history", i18n.TrayClipboardHistory, sc.ClipboardHistory, coord.ShowClipboardHistory),
-		item("shelf", i18n.Shelf, sc.Shelf, coord.ShowShelf),
 		mygo.Separator(),
 		item("live-pin", i18n.LivePin, sc.LivePin, coord.StartLivePin),
 		mygo.Separator(),
