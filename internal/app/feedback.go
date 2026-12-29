@@ -100,29 +100,26 @@ func (c *Coordinator) showCard(img *image.NRGBA, display uint32, path string) {
 	}
 	w = mygo.NewWindow(mygo.WindowOptions{
 		Title: "Kairo", Width: 372, Height: 148,
-		Frameless: true, Transparent: true, Panel: true, Hidden: true, DisableResize: true,
+		Frameless: true, Transparent: true, Vibrancy: mygo.VibrancyPopover, Panel: true, Hidden: true, DisableResize: true,
 		CornerRadius: 14, BackgroundColor: "#00000000",
 		Position: &mygo.Point{X: b.X + b.Width - 390, Y: b.Y + b.Height - 166},
 		Content: ui.View(func() {
 			theme.Apply()
 			tk := theme.TokensOf()
-			surfaceBg := s.RGB(255, 255, 255)
-			surfaceRim := s.RGBA(15, 23, 42, 0.10)
-			thumbBg := s.Hex("#F1F5F9")
-			pillBg := s.Hex("#F1F5F9")
-			pillHover := s.Hex("#E2E8F0")
+			surfaceRim := s.RGBA(15, 23, 42, 0.08)
+			thumbBg := s.RGBA(255, 255, 255, 0.72)
+			pillBg := s.RGBA(255, 255, 255, 0.78)
+			pillHover := s.RGBA(255, 255, 255, 0.95)
 			if tk.Dark {
-				surfaceBg = s.Hex("#1E222B")
-				surfaceRim = s.RGBA(255, 255, 255, 0.12)
-				thumbBg = s.Hex("#141820")
+				surfaceRim = s.RGBA(255, 255, 255, 0.10)
+				thumbBg = s.RGBA(20, 24, 32, 0.72)
 				pillBg = s.RGBA(255, 255, 255, 0.08)
 				pillHover = s.RGBA(255, 255, 255, 0.14)
 			}
 			ui.Shortcut(0, ui.KeyEscape, c.dismissCard)
 			ui.Column().Style(
 				s.Width(s.Fill), s.Height(s.Fill), s.Padding(12), s.Gap(10),
-				s.Background(surfaceBg), s.Radius(14),
-				s.BorderWidth(1), s.BorderColor(surfaceRim),
+				s.Background(s.Transparent),
 			).OnHover(hover).Children(func() {
 				ui.Row().Style(s.Align(s.Center), s.Gap(10)).Children(func() {
 					ui.Box().Style(

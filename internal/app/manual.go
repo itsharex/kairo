@@ -184,10 +184,9 @@ func manualViewWithOptions(initial, initialTarget string, tr func(i18n.Key) stri
 			return en
 		}
 
-		// Match ResultPanel's Apple Design material tokens exactly.
+		// Match ResultPanel's Apple Design material tokens cleanly without double window rims.
 		accent := s.Hex("#2B7CFF")
 		accentHover := s.Hex("#1A66E8")
-		glassRim := s.RGBA(255, 255, 255, 0.52)
 		cardBg := s.RGBA(255, 255, 255, 0.92)
 		cardRim := s.RGBA(15, 23, 42, 0.08)
 		cardShadow := s.Shadow(
@@ -197,7 +196,6 @@ func manualViewWithOptions(initial, initialTarget string, tr func(i18n.Key) stri
 		if tk.Dark {
 			accent = s.Hex("#3B8BFF")
 			accentHover = s.Hex("#5EA2FF")
-			glassRim = s.RGBA(255, 255, 255, 0.14)
 			cardBg = s.RGBA(30, 34, 43, 0.90)
 			cardRim = s.RGBA(255, 255, 255, 0.10)
 			cardShadow = s.Shadow(s.BoxShadow{Y: 4, Blur: 14, Color: s.RGBA(0, 0, 0, 0.34)})
@@ -208,8 +206,6 @@ func manualViewWithOptions(initial, initialTarget string, tr func(i18n.Key) stri
 			s.Padding(0, spacing.Panel, spacing.Group, spacing.Panel),
 			s.Gap(spacing.Related),
 			s.Background(s.Transparent),
-			s.Radius(16),
-			s.BorderWidth(1), s.BorderColor(glassRim),
 		).Children(func() {
 			// Compact draggable header bar matching ResultPanel.
 			ui.Row().DragWindow().Style(

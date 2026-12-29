@@ -22,15 +22,6 @@ func appleAccentHover(tk *theme.Tokens) s.Color {
 	return s.Hex("#1A66E8")
 }
 
-// appleGlassRim returns the subtle specular border that catches light on
-// translucent macOS VibrancyPopover surfaces.
-func appleGlassRim(tk *theme.Tokens) s.Color {
-	if tk.Dark {
-		return s.RGBA(255, 255, 255, 0.14)
-	}
-	return s.RGBA(255, 255, 255, 0.52)
-}
-
 // appleCardSurface returns a high-contrast content card surface placed on top
 // of a translucent VibrancyPopover window (never stacking light glass on glass).
 func appleCardSurface(tk *theme.Tokens) s.Color {

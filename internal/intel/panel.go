@@ -878,9 +878,6 @@ func (p *ResultPanel) view() {
 		s.Padding(0, spacing.Panel, spacing.Group, spacing.Panel),
 		s.Gap(spacing.Related),
 		s.Background(s.Transparent),
-		s.Radius(16),
-		s.BorderWidth(1),
-		s.BorderColor(appleGlassRim(tk)),
 	).Children(func() { p.panelContents(tk) })
 }
 

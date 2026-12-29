@@ -58,27 +58,22 @@ private func showToast(_ displayID: UInt32, _ message: UnsafePointer<CChar>?, wa
         panel.setAccessibilityLabel(text)
 
         let background = NSVisualEffectView(frame: NSRect(origin: .zero, size: frame.size))
+        background.blendingMode = .behindWindow
         background.material = .popover
         background.state = .active
         background.wantsLayer = true
         background.setAccessibilityRole(.group)
         background.setAccessibilityLabel(text)
-        background.layer?.cornerRadius = 19
+        background.maskImage = pillMaskImage(size: frame.size, radius: height / 2)
+        background.layer?.cornerRadius = height / 2
+        if #available(macOS 10.15, *) {
+            background.layer?.cornerCurve = .continuous
+        }
         background.layer?.masksToBounds = true
-        background.layer?.borderWidth = 1
-        background.layer?.borderColor = NSColor.separatorColor.withAlphaComponent(0.45).cgColor
-        let gradient = CAGradientLayer()
-        gradient.frame = background.bounds
-        gradient.colors = [
-            NSColor.controlBackgroundColor.withAlphaComponent(0.98).cgColor,
-            NSColor.windowBackgroundColor.withAlphaComponent(0.96).cgColor,
-        ]
-        gradient.startPoint = CGPoint(x: 0.5, y: 1)
-        gradient.endPoint = CGPoint(x: 0.5, y: 0)
-        background.layer?.insertSublayer(gradient, at: 0)
         background.addSubview(icon)
         background.addSubview(label)
         panel.contentView = background
+        panel.invalidateShadow()
         copyToast = panel
         panel.alphaValue = 0
         panel.setFrame(frame.offsetBy(dx: 0, dy: 8), display: false)
@@ -108,6 +103,16 @@ private func showToast(_ displayID: UInt32, _ message: UnsafePointer<CChar>?, wa
         copyToastDismiss = dismiss
         DispatchQueue.main.asyncAfter(deadline: .now() + 3, execute: dismiss)
     }
+}
+
+private func pillMaskImage(size: NSSize, radius: CGFloat) -> NSImage {
+    let image = NSImage(size: size, flipped: false) { rect in
+        NSColor.black.setFill()
+        NSBezierPath(roundedRect: rect, xRadius: radius, yRadius: radius).fill()
+        return true
+    }
+    image.capInsets = NSEdgeInsets(top: radius, left: radius, bottom: radius, right: radius)
+    return image
 }
 
 // ScreenCaptureKit can include a previous confirmation on rapid captures.

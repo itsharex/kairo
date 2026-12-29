@@ -505,21 +505,17 @@ func (c *Coordinator) clipboardHistoryView(st *clipboardPanelState, tr func(i18n
 		accentHover := s.Hex("#1A66E8")
 		pinColor := s.Hex("#D97706")
 		dangerFg := s.Hex("#E5484D")
-		shellBg := s.RGBA(250, 251, 253, 0.95)
-		shellRim := s.RGBA(15, 23, 42, 0.09)
-		cardBg := s.RGBA(255, 255, 255, 0.98)
+		cardBg := s.RGBA(255, 255, 255, 0.92)
 		cardSelBg := s.Hex("#EEF5FF")
 		cardRim := s.RGBA(15, 23, 42, 0.08)
 		pillBg := s.Hex("#F2F4F8")
 		pillHover := s.Hex("#E6EAF0")
 		if tk.Dark {
-			accent = s.Hex("#0A84FF")
-			accentHover = s.Hex("#2E96FF")
+			accent = s.Hex("#3B8BFF")
+			accentHover = s.Hex("#5EA2FF")
 			pinColor = s.Hex("#FBBF24")
 			dangerFg = s.Hex("#FF6961")
-			shellBg = s.RGBA(28, 30, 35, 0.92)
-			shellRim = s.RGBA(255, 255, 255, 0.14)
-			cardBg = s.RGBA(40, 42, 48, 0.94)
+			cardBg = s.RGBA(30, 34, 43, 0.90)
 			cardSelBg = s.Hex("#1A2942")
 			cardRim = s.RGBA(255, 255, 255, 0.10)
 			pillBg = s.RGBA(255, 255, 255, 0.07)
@@ -640,9 +636,7 @@ func (c *Coordinator) clipboardHistoryView(st *clipboardPanelState, tr func(i18n
 
 		ui.Column().Style(
 			s.Width(s.Fill), s.Height(s.Fill),
-			s.Radius(16), s.Overflow(s.Clip),
-			s.Background(shellBg),
-			s.BorderWidth(1), s.BorderColor(shellRim),
+			s.Background(s.Transparent),
 		).Children(func() {
 			// Header: icon + title + close.
 			ui.Row().DragWindow().Style(
